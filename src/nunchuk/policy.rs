@@ -21,6 +21,9 @@ pub fn analyze_paths(desc: &Descriptor<DescriptorPublicKey>) -> Result<Vec<Spend
     let policy = first
         .lift()
         .map_err(|e| Error::Parse(format!("lift to policy: {e}")))?;
+    if let Some(why) = timelock_problem(&policy) {
+        return Err(Error::Unsupported(why.into()));
+    }
 
     // Flatten the OR-disjunction tree into individual spend branches. A
     // decaying policy nests its recovery tiers (`or_d(primary, or_d(rec1,
@@ -66,6 +69,34 @@ fn analyze_branch(sem: &Sem) -> SpendPath {
         total_keys: total,
         relative_timelock_blocks: older,
         signer_fingerprints: fingerprints,
+    }
+}
+
+/// Recovery paths are matched against each input's nSequence as a block count, so
+/// only relative block-height timelocks are modelled. A time-based `older()` or
+/// any absolute `after()` would be misread as a primary path and auto-signed
+/// (SFT-8800), so such descriptors are refused.
+fn timelock_problem(sem: &Sem) -> Option<&'static str> {
+    match sem {
+        Semantic::After(_) => Some("absolute timelocks (after) are not supported"),
+        Semantic::Older(n) if !n.is_height_locked() => {
+            Some("time-based relative timelocks are not supported; use a block count")
+        }
+        Semantic::Thresh(t) => t.iter().find_map(|c| timelock_problem(c.as_ref())),
+        _ => None,
+    }
+}
+
+/// Why a registered descriptor's timelocks can't be handled, if they can't. Checked
+/// at signing too, for wallets registered before such descriptors were refused.
+pub fn unsupported_timelock(descriptor_text: &str) -> Option<String> {
+    let parsed = match super::descriptor::import(descriptor_text) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("{e}")),
+    };
+    match analyze_paths(&parsed.descriptor) {
+        Ok(_) => None,
+        Err(e) => Some(format!("{e}")),
     }
 }
 
@@ -201,6 +232,32 @@ pub fn spend_policy_violation(
         .lift()
         .map_err(|e| Error::Parse(format!("lift to policy: {e}")))?;
 
+    // Two different keys behind one 4-byte fingerprint would be counted, labelled
+    // and deduplicated as a single signer, e.g. an agent key carrying the Platform
+    // Key's fingerprint (SFT-8800). Only Passport's own accounts may share one.
+    let mut by_fp: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut shared_fp: Option<String> = None;
+    desc.for_each_key(|k| {
+        if !is_passport(k) {
+            let fp = k.master_fingerprint().to_string();
+            let id = base_key_id(k);
+            let ids = by_fp.entry(fp.clone()).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            if ids.len() > 1 {
+                shared_fp = Some(fp);
+            }
+        }
+        true
+    });
+    if let Some(fp) = shared_fp {
+        return Ok(Some(format!(
+            "two different keys share the fingerprint {fp}"
+        )));
+    }
+
     let agent_only = |k: &DescriptorPublicKey| !is_passport(k) && !is_pinned_platform_key(k);
     if can_satisfy(&policy, &agent_only) {
         return Ok(Some(
@@ -222,6 +279,24 @@ pub fn spend_policy_violation(
         }
     }
     Ok(None)
+}
+
+/// The key itself, without its origin or derivation suffix, so one xpub used on
+/// several paths (`<0;1>`, `<2;3>`) is one key.
+fn base_key_id(k: &DescriptorPublicKey) -> String {
+    match k {
+        DescriptorPublicKey::XPub(x) => x.xkey.to_string(),
+        DescriptorPublicKey::MultiXPub(x) => x.xkey.to_string(),
+        DescriptorPublicKey::Single(_) => k.to_string(),
+    }
+}
+
+/// The same identity for a stored signer row: its key text without the
+/// `[origin]` prefix or the derivation suffix.
+pub fn signer_key_id(s: &PolicySigner) -> &str {
+    let k = s.xpub.as_str();
+    let k = k.find(']').map_or(k, |i| &k[i + 1..]);
+    k.split('/').next().unwrap_or(k)
 }
 
 /// All signers in the descriptor, flagged for Passport ownership.

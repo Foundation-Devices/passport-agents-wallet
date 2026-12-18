@@ -139,6 +139,22 @@ pub fn match_psbt(
         });
     }
 
+    // A wallet registered before time-based and absolute timelocks were refused
+    // can't have its active path inferred from nSequence: never sign for it
+    // (SFT-8800).
+    if let Some(why) = super::policy::unsupported_timelock(&policy.descriptor) {
+        reasons.push(why);
+        return Ok(MatchResult {
+            matched: true,
+            active_path: None,
+            active_timelock_blocks: None,
+            passport_can_sign: false,
+            matched_inputs,
+            total_inputs,
+            reasons,
+        });
+    }
+
     // Infer the active branch from every input's nSequence. For a decaying
     // (multi-tier) policy, a relative-block nSequence unlocks every recovery
     // tier whose older(n) it satisfies; the deepest tier reached (largest n)

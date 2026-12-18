@@ -70,6 +70,12 @@ fn shared_secp() -> &'static Secp256k1<All> {
 const DATA_SUBDIR: &str = ".passport-nunchuk-signer-keyos";
 const MAX_PSBT_BYTES: u64 = 1_048_576;
 const MAX_DESCRIPTOR_BYTES: u64 = 131_072;
+/// Cap on each persisted state file (ledger, limits), enforced on write and on read
+/// so the device can always read back what it wrote (SFT-8800).
+const MAX_STATE_BYTES: u64 = 1_048_576;
+/// Longest destination / wallet name accepted in a host `log` report (SFT-8800).
+const MAX_LOG_DEST_BYTES: usize = 128;
+const MAX_LOG_WALLET_BYTES: usize = 64;
 
 // File-exchange paths inside DATA_SUBDIR (Nunchuk on the same host reads/writes
 // these for the Signet test). No QR: Nunchuk is file-only (no UR/BBQr/scanner).
@@ -864,27 +870,11 @@ fn app_main(_cx: AppContext, ui: AppWindow) {
                 .get_import_name()
                 .trim()
                 .to_string();
+            // The checksum on the review screen is the wallet the user approved.
+            let reviewed = ui.global::<Callbacks>().get_detail_id().to_string();
             let result = {
                 let mut st = state.lock().unwrap();
-                match st.pending_import.take() {
-                    Some(mut reg) => {
-                        if !chosen.is_empty() {
-                            reg.name = chosen;
-                        }
-                        match save_policy(&st.data_dir, &reg) {
-                            Ok(()) => st
-                                .policies
-                                .add(reg.clone())
-                                .map(|_| reg)
-                                .map_err(|e| anyhow::anyhow!("{e}")),
-                            Err(e) => {
-                                st.pending_import = Some(reg);
-                                Err(e)
-                            }
-                        }
-                    }
-                    None => Err(anyhow::anyhow!(tr::lookup_id(TrId::ErrorNothingToImport))),
-                }
+                commit_reviewed_import(&mut st, &reviewed, &chosen)
             };
             let cb = ui.global::<Callbacks>();
             cb.set_import_committed(false);
@@ -1272,7 +1262,7 @@ fn app_main(_cx: AppContext, ui: AppWindow) {
                 st.history.begin_session();
                 st.safe_mode = false;
                 st.safe_mode_reason = String::new();
-                let _ = save_history(&st.data_dir, &st.history);
+                let _ = reset_history(&st.data_dir, &st.history);
                 let _ = save_spend_policy(&st.data_dir, &st.spend_policy);
             }
             refresh_home(&ui, &state);
@@ -1428,15 +1418,20 @@ enum SignResult {
 /// wallet, applies the policy gate, signs in-policy (recording it), or returns
 /// Pending (over-policy / recovery) / Refused. Both transports call this, so the
 /// USB sign path is identical to the file-bridge one.
-/// True for a 2-of-3 cloud-assisted wallet (Nunchuk Platform Key present): two or
-/// more distinct external signers besides Prime. In these, Prime is the over-limit
-/// approval gate, not an auto-signer.
+/// True for a 2-of-3 cloud-assisted wallet (Nunchuk Platform Key present): the
+/// pinned Platform Key, or two or more distinct external signers besides Prime. In
+/// these, Prime is the over-limit approval gate, not an auto-signer. Signers are
+/// told apart by their key, not their 4-byte fingerprint, which any key can claim
+/// (SFT-8800).
 fn is_cloud_assisted(reg: &RegisteredPolicy) -> bool {
+    if reg.signers.iter().any(policy::is_pinned_platform_signer) {
+        return true;
+    }
     let mut seen = std::collections::HashSet::new();
     reg.signers
         .iter()
         .filter(|s| !s.owned_by_passport)
-        .filter(|s| seen.insert(s.fingerprint.clone()))
+        .filter(|s| seen.insert(policy::signer_key_id(s)))
         .count()
         >= 2
 }
@@ -1688,14 +1683,18 @@ fn process_request(
                             name: reg.name.clone(),
                             checksum: reg.descriptor_checksum,
                         }
-                    } else if st
-                        .pending_import
-                        .as_ref()
-                        .is_some_and(|p| p.descriptor_checksum == reg.descriptor_checksum)
-                    {
-                        // Staged and waiting for the tap; have the host poll again.
-                        Response::Pending {
-                            reason: "awaiting on-device approval".into(),
+                    } else if let Some(staged) = st.pending_import.as_ref() {
+                        if staged.descriptor_checksum == reg.descriptor_checksum {
+                            // Staged and waiting for the tap; have the host poll again.
+                            Response::Pending {
+                                reason: "awaiting on-device approval".into(),
+                            }
+                        } else {
+                            // Never swap the wallet under review: the user would
+                            // approve one descriptor and enrol another (SFT-8800).
+                            Response::error(
+                                "another wallet is awaiting review on Passport; approve or cancel it there first",
+                            )
                         }
                     } else {
                         // Stage it and raise the approval screen. Enrolment only happens on
@@ -1718,8 +1717,17 @@ fn process_request(
             txid,
             wallet,
         } => {
+            // Bound what a host can add to the ledger (SFT-8800): a real txid, and
+            // short display strings.
+            if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Response::error("log: txid must be 64 hex characters");
+            }
+            if dest.len() > MAX_LOG_DEST_BYTES || wallet.len() > MAX_LOG_WALLET_BYTES {
+                return Response::error("log: destination or wallet name is too long");
+            }
             let already = st.history.has_txid(&txid);
             if !already {
+                let before = st.history.clone();
                 st.history.record(history::SpendRecord {
                     unix_time: now_secs(),
                     amount_sats,
@@ -1731,7 +1739,12 @@ fn process_request(
                     // don't count toward enforcement anyway, so leave it empty.
                     wallet_id: String::new(),
                 });
-                let _ = save_history(&st.data_dir, &st.history);
+                // Keep memory and disk in step: an unsaved report must not sit in
+                // memory and make the next device debit's save fail.
+                if let Err(e) = save_history(&st.data_dir, &st.history) {
+                    st.history = before;
+                    return Response::error(format!("log not recorded: {e}"));
+                }
                 st.needs_refresh = true;
             }
             Response::Logged { txid }
@@ -2533,6 +2546,39 @@ fn register_descriptor(
     Ok(reg)
 }
 
+/// Enrol the staged import, but only if it is the wallet the user reviewed: the
+/// checksum shown on the review screen must match the staged one (SFT-8800). On
+/// a mismatch nothing is enrolled and the review screen is raised again for what
+/// is actually staged.
+fn commit_reviewed_import(
+    st: &mut AppState,
+    reviewed_checksum: &str,
+    chosen_name: &str,
+) -> anyhow::Result<RegisteredPolicy> {
+    let Some(mut reg) = st.pending_import.take() else {
+        anyhow::bail!("{}", tr::lookup_id(TrId::ErrorNothingToImport));
+    };
+    if reg.descriptor_checksum != reviewed_checksum {
+        st.pending_import = Some(reg);
+        st.usb_register_pending = true;
+        anyhow::bail!("The wallet changed while you were reviewing it. Review it again.");
+    }
+    if !chosen_name.is_empty() {
+        reg.name = chosen_name.to_string();
+    }
+    match save_policy(&st.data_dir, &reg) {
+        Ok(()) => st
+            .policies
+            .add(reg.clone())
+            .map(|_| reg)
+            .map_err(|e| anyhow::anyhow!("{e}")),
+        Err(e) => {
+            st.pending_import = Some(reg);
+            Err(e)
+        }
+    }
+}
+
 /// Is `k` derived from this device's seed? Re-derives the xpub at the key's own
 /// origin path and compares, so it holds for any account (including a separate
 /// recovery account), not just the default one, and can't be faked with a
@@ -3215,34 +3261,115 @@ fn write_one(_dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Low-level: read one app-data file's bytes (None if absent/unreadable).
-#[cfg(not(keyos))]
-fn read_one(dir: &Path, name: &str) -> Option<Vec<u8>> {
-    read_bytes_path_limited(&dir.join(name), MAX_DESCRIPTOR_BYTES, "json").ok()
-}
-#[cfg(keyos)]
-fn read_one(_dir: &Path, name: &str) -> Option<Vec<u8>> {
-    let fs = FileSystem::default();
-    read_bytes_fs_limited(
-        &fs,
-        name,
-        fs::Location::AppData,
-        MAX_DESCRIPTOR_BYTES,
-        "json",
-    )
-    .ok()
+/// What one A/B slot file holds. "Missing" (never written) is told apart from
+/// "Unreadable" (present but too large or an I/O error): an unreadable slot may
+/// hold the newest copy, so it must never be treated as absent (SFT-8800).
+enum SlotRead {
+    Missing,
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
-fn read_versioned_slot(dir: &Path, name: &str) -> Option<Versioned> {
-    read_one(dir, name).and_then(|b| serde_json::from_slice::<Versioned>(&b).ok())
+/// Low-level: read one app-data file's bytes, capped at `MAX_STATE_BYTES`.
+#[cfg(not(keyos))]
+fn read_one(dir: &Path, name: &str) -> SlotRead {
+    let path = dir.join(name);
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SlotRead::Missing,
+        Err(_) => return SlotRead::Unreadable,
+        Ok(_) => {}
+    }
+    match read_bytes_path_limited(&path, MAX_STATE_BYTES, "json") {
+        Ok(b) => SlotRead::Bytes(b),
+        Err(_) => SlotRead::Unreadable,
+    }
+}
+#[cfg(keyos)]
+fn read_one(_dir: &Path, name: &str) -> SlotRead {
+    let fs = FileSystem::default();
+    match fs.metadata(name, fs::Location::AppData) {
+        Err(fs::Error::FileNotFound) => return SlotRead::Missing,
+        Err(_) => return SlotRead::Unreadable,
+        Ok(_) => {}
+    }
+    match read_bytes_fs_limited(&fs, name, fs::Location::AppData, MAX_STATE_BYTES, "json") {
+        Ok(b) => SlotRead::Bytes(b),
+        Err(_) => SlotRead::Unreadable,
+    }
+}
+
+/// One A/B slot, classified. `Torn` = readable but not a valid envelope (a
+/// power-cut mid-write); the other slot then holds the last good copy.
+enum Slot {
+    Missing,
+    Valid(Versioned),
+    Torn,
+    Unreadable,
+}
+
+fn read_slot(dir: &Path, name: &str) -> Slot {
+    match read_one(dir, name) {
+        SlotRead::Missing => Slot::Missing,
+        SlotRead::Unreadable => Slot::Unreadable,
+        SlotRead::Bytes(b) => match serde_json::from_slice::<Versioned>(&b) {
+            Ok(v) => Slot::Valid(v),
+            Err(_) => Slot::Torn,
+        },
+    }
+}
+
+/// Can this pair of slots be loaded without losing data? An unreadable slot may be
+/// the newest copy, and two slots with no valid copy mean data was lost; either way
+/// the loader fails closed and a normal save must not paper over it.
+fn slots_healthy(a: &Slot, b: &Slot) -> bool {
+    let unreadable = matches!(a, Slot::Unreadable) || matches!(b, Slot::Unreadable);
+    let any_valid = matches!(a, Slot::Valid(_)) || matches!(b, Slot::Valid(_));
+    let any_present = !matches!(a, Slot::Missing) || !matches!(b, Slot::Missing);
+    !unreadable && (any_valid || !any_present)
 }
 
 /// Persist `value` to the older of the two slots, with a higher `seq`.
-fn save_versioned<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> anyhow::Result<()> {
+///
+/// The encoded envelope must fit `MAX_STATE_BYTES`, the same cap the loader reads
+/// with, so the device never writes a file it can't read back (SFT-8800).
+///
+/// If the store can't currently be loaded (an unreadable slot, or no valid copy),
+/// a normal save is refused: writing would turn a fail-closed load into a valid
+/// but older or emptier one. `replace_unreadable` is for explicit user actions
+/// (resetting the budget, re-saving limits) and overwrites both slots instead.
+fn save_versioned<T: serde::Serialize>(
+    dir: &Path,
+    name: &str,
+    value: &T,
+    replace_unreadable: bool,
+) -> anyhow::Result<()> {
     let (slot_a, slot_b) = (format!("{name}.0"), format!("{name}.1"));
-    let seq_a = read_versioned_slot(dir, &slot_a).map(|v| v.seq);
-    let seq_b = read_versioned_slot(dir, &slot_b).map(|v| v.seq);
+    let a = read_slot(dir, &slot_a);
+    let b = read_slot(dir, &slot_b);
+    let seq_of = |s: &Slot| match s {
+        Slot::Valid(v) => Some(v.seq),
+        _ => None,
+    };
+    let (seq_a, seq_b) = (seq_of(&a), seq_of(&b));
     let next_seq = seq_a.unwrap_or(0).max(seq_b.unwrap_or(0)).wrapping_add(1);
+    let env = Versioned {
+        seq: next_seq,
+        data: serde_json::to_value(value)?,
+    };
+    let bytes = serde_json::to_vec(&env)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        anyhow::bail!(
+            "{name} would be {} bytes, over the {MAX_STATE_BYTES}-byte limit",
+            bytes.len()
+        );
+    }
+    if !slots_healthy(&a, &b) {
+        if !replace_unreadable {
+            anyhow::bail!("{name} can't be read back; refusing to overwrite it");
+        }
+        write_one(dir, &slot_a, &bytes)?;
+        return write_one(dir, &slot_b, &bytes);
+    }
     // Write the new copy to the older/invalid slot so the newest stays intact.
     let target = match (seq_a, seq_b) {
         (None, _) => slot_a,
@@ -3255,37 +3382,37 @@ fn save_versioned<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> any
             }
         }
     };
-    let env = Versioned {
-        seq: next_seq,
-        data: serde_json::to_value(value)?,
-    };
-    write_one(dir, &target, serde_json::to_string(&env)?.as_bytes())
+    write_one(dir, &target, &bytes)
 }
 
 /// Load the newer valid slot. Falls back to a legacy single-file `name` (pre-A/B
 /// builds) for a one-time migration.
 fn load_versioned<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Loaded<T> {
     let (slot_a, slot_b) = (format!("{name}.0"), format!("{name}.1"));
-    let raw_a = read_one(dir, &slot_a);
-    let raw_b = read_one(dir, &slot_b);
-    if raw_a.is_none() && raw_b.is_none() {
+    let a = read_slot(dir, &slot_a);
+    let b = read_slot(dir, &slot_b);
+    if matches!((&a, &b), (Slot::Missing, Slot::Missing)) {
         // No A/B slots: migrate a legacy single file if present, else first run.
         return match read_one(dir, name) {
-            Some(bytes) => match serde_json::from_slice::<T>(&bytes) {
+            SlotRead::Bytes(bytes) => match serde_json::from_slice::<T>(&bytes) {
                 Ok(v) => Loaded::Valid(v),
                 Err(_) => Loaded::Corrupt,
             },
-            None => Loaded::Absent,
+            SlotRead::Unreadable => Loaded::Corrupt,
+            SlotRead::Missing => Loaded::Absent,
         };
     }
-    // At least one slot file exists. Pick the newer one that still parses.
-    let a = raw_a.and_then(|b| serde_json::from_slice::<Versioned>(&b).ok());
-    let b = raw_b.and_then(|b| serde_json::from_slice::<Versioned>(&b).ok());
+    // An unreadable slot (too large, I/O error) may hold the newest copy; loading
+    // the other one would silently roll it back. Fail closed (SFT-8800).
+    if matches!(a, Slot::Unreadable) || matches!(b, Slot::Unreadable) {
+        return Loaded::Corrupt;
+    }
+    // Pick the newer slot that still parses.
     let best = match (a, b) {
-        (Some(a), Some(b)) => Some(if a.seq >= b.seq { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+        (Slot::Valid(a), Slot::Valid(b)) => Some(if a.seq >= b.seq { a } else { b }),
+        (Slot::Valid(a), _) => Some(a),
+        (_, Slot::Valid(b)) => Some(b),
+        _ => None,
     };
     match best.and_then(|env| serde_json::from_value::<T>(env.data).ok()) {
         Some(v) => Loaded::Valid(v),
@@ -3305,8 +3432,10 @@ fn load_spend_policy(dir: &Path) -> (gate::SpendPolicy, bool) {
         Loaded::Corrupt => (gate::SpendPolicy::default(), true),
     }
 }
+/// Limits are only ever saved by the user on the device, so a save replaces an
+/// unreadable copy (that's how "re-save your spending policy" clears the pause).
 fn save_spend_policy(dir: &Path, p: &gate::SpendPolicy) -> anyhow::Result<()> {
-    save_versioned(dir, "policy.json", p)
+    save_versioned(dir, "policy.json", p, true)
 }
 /// Load the spend ledger. Returns (history, unsafe) where `unsafe` = the ledger
 /// was corrupt: the velocity budget can't be trusted, so pause auto-signing.
@@ -3317,8 +3446,14 @@ fn load_history(dir: &Path) -> (history::SpendHistory, bool) {
         Loaded::Corrupt => (history::SpendHistory::new(), true),
     }
 }
+/// Routine ledger save. Refused while the saved ledger can't be read back, so a
+/// host-triggered write can't replace it with the empty in-memory one.
 fn save_history(dir: &Path, h: &history::SpendHistory) -> anyhow::Result<()> {
-    save_versioned(dir, "history.json", h)
+    save_versioned(dir, "history.json", h, false)
+}
+/// The user's "Reset budget": replaces an unreadable ledger with the current one.
+fn reset_history(dir: &Path, h: &history::SpendHistory) -> anyhow::Result<()> {
+    save_versioned(dir, "history.json", h, true)
 }
 
 /// Per-wallet policy overrides, keyed by descriptor checksum. A wallet with no
@@ -3334,7 +3469,7 @@ fn load_wallet_policies(dir: &Path) -> (WalletPolicies, bool) {
     }
 }
 fn save_wallet_policies(dir: &Path, m: &WalletPolicies) -> anyhow::Result<()> {
-    save_versioned(dir, "wallet_policies.json", m)
+    save_versioned(dir, "wallet_policies.json", m, true)
 }
 
 /// Human-readable estimate of a relative block count (~10 min/block).
@@ -3822,8 +3957,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = gate::SpendPolicy::default();
-        save_versioned(&dir, "t.json", &p).unwrap();
-        save_versioned(&dir, "t.json", &p).unwrap(); // both slots now hold valid copies
+        save_versioned(&dir, "t.json", &p, false).unwrap();
+        save_versioned(&dir, "t.json", &p, false).unwrap(); // both slots now hold valid copies
         std::fs::write(dir.join("t.json.1"), b"{ truncated").unwrap(); // simulate a power-cut
         assert!(
             matches!(
@@ -4790,7 +4925,7 @@ mod tests {
                     amount_sats: 1,
                     dest: "d".into(),
                     kind: history::SignKind::External,
-                    txid: format!("old{i}"),
+                    txid: format!("{i:064x}"),
                     wallet: String::new(),
                     wallet_id: String::new(),
                 });
@@ -4802,7 +4937,7 @@ mod tests {
             Request::Log {
                 amount_sats: 1,
                 dest: "d".into(),
-                txid: "old0".into(),
+                txid: format!("{:064x}", 0),
                 wallet: String::new(),
             },
         );
@@ -5010,5 +5145,285 @@ mod tests {
         psbt.inputs[0].non_witness_utxo = None;
         assert!(lpsbt::outflow_sats(&psbt, &reg, GAP).is_err());
         assert!(lpsbt::verified_input_values(&psbt).is_err());
+    }
+
+    // --- SFT-8800 ---------------------------------------------------------
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nunchuk-sft8800-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ledger_with(n: u64) -> history::SpendHistory {
+        let mut h = history::SpendHistory::new();
+        for i in 0..n {
+            h.record(history::SpendRecord {
+                unix_time: 0,
+                amount_sats: 1_000,
+                dest: "tb1qdest".into(),
+                kind: history::SignKind::Auto,
+                txid: format!("{i:064x}"),
+                wallet: String::new(),
+                wallet_id: String::new(),
+            });
+        }
+        h
+    }
+
+    /// An oversized slot must not read as absent: with one slot oversized the older
+    /// slot must not load (rollback), and with both oversized the ledger must not
+    /// restart empty. Both fail closed, and routine saves can't paper over it.
+    #[test]
+    fn oversized_ledger_slot_fails_closed() {
+        let dir = fresh_dir("oversized");
+        save_history(&dir, &ledger_with(1)).unwrap();
+        save_history(&dir, &ledger_with(2)).unwrap();
+        let big = vec![b' '; MAX_STATE_BYTES as usize + 1];
+
+        std::fs::write(dir.join("history.json.1"), &big).unwrap();
+        let (h, unsafe_) = load_history(&dir);
+        assert!(
+            unsafe_,
+            "one oversized slot must not roll back to the older one"
+        );
+        assert!(h.is_empty());
+        assert!(
+            save_history(&dir, &ledger_with(0)).is_err(),
+            "a routine save must not replace an unreadable ledger"
+        );
+        assert!(
+            load_history(&dir).1,
+            "still fail-closed after the refused save"
+        );
+
+        std::fs::write(dir.join("history.json.0"), &big).unwrap();
+        assert!(
+            load_history(&dir).1,
+            "both oversized must not restart empty"
+        );
+
+        // The user's explicit reset is the way out.
+        reset_history(&dir, &ledger_with(3)).unwrap();
+        let (h, unsafe_) = load_history(&dir);
+        assert!(!unsafe_);
+        assert_eq!(h.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The device must never write a ledger it can't read back.
+    #[test]
+    fn ledger_over_the_cap_is_never_written() {
+        let dir = fresh_dir("cap");
+        save_history(&dir, &ledger_with(2)).unwrap();
+        let huge = ledger_with(8_000);
+        assert!(serde_json::to_vec(&huge).unwrap().len() as u64 > MAX_STATE_BYTES);
+        assert!(save_history(&dir, &huge).is_err());
+        let (h, unsafe_) = load_history(&dir);
+        assert!(!unsafe_);
+        assert_eq!(h.len(), 2, "the last good ledger is intact");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Host `log` reports are bounded, and one that can't be saved isn't kept.
+    #[test]
+    fn log_reports_are_bounded_and_rolled_back_on_save_failure() {
+        use device_protocol::{Request, Response};
+        let st = test_state(false);
+        st.lock().unwrap().data_dir = fresh_dir("log");
+        let log = |txid: String, dest: String| Request::Log {
+            amount_sats: 1,
+            dest,
+            txid,
+            wallet: String::new(),
+        };
+        assert!(matches!(
+            process_request(&st, log("abc".into(), "d".into())),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            process_request(&st, log(format!("{:064x}", 1), "d".repeat(500))),
+            Response::Error { .. }
+        ));
+        assert!(st.lock().unwrap().history.is_empty());
+        assert!(matches!(
+            process_request(&st, log(format!("{:064x}", 2), "tb1qdest".into())),
+            Response::Logged { .. }
+        ));
+        assert_eq!(st.lock().unwrap().history.len(), 1);
+
+        // Ledger unreadable on disk: the report is refused and not kept in memory.
+        let dir = st.lock().unwrap().data_dir.clone();
+        std::fs::write(
+            dir.join("history.json.0"),
+            vec![b' '; MAX_STATE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            process_request(&st, log(format!("{:064x}", 3), "tb1qdest".into())),
+            Response::Error { .. }
+        ));
+        assert_eq!(st.lock().unwrap().history.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent key carrying the Platform Key's fingerprint beside the real one is
+    /// refused at registration, and a stored wallet like it is still treated as
+    /// cloud-assisted (never auto-signed).
+    #[test]
+    fn second_key_sharing_platform_fingerprint_is_not_hidden() {
+        let (_secp, _x, fp) = device();
+        let (prime, platform) = (test_key(0x11), pinned_platform());
+        let fake = key_at(0x99, "m/48'/1'/197'/2'", Some("ecfed4c1"));
+        let desc = format!("wsh(sortedmulti(2,{fake}/<0;1>/*,{prime}/<0;1>/*,{platform}/<0;1>/*))");
+        let err = register(&desc).unwrap_err().to_string();
+        assert!(err.contains("share the fingerprint"), "got: {err}");
+
+        let parsed = descriptor::import(&desc).unwrap();
+        let mut reg =
+            policy::build_registered_policy("p", "Legacy", "testnet", &parsed, fp).unwrap();
+        assert!(is_cloud_assisted(&reg));
+        // Even without the pinned key, two keys behind one fingerprint are two signers.
+        let other = key_at(0x98, "m/48'/1'/197'/2'", Some("ecfed4c1"));
+        let desc2 = format!("wsh(sortedmulti(2,{fake}/<0;1>/*,{prime}/<0;1>/*,{other}/<0;1>/*))");
+        reg = policy::build_registered_policy(
+            "q",
+            "Legacy",
+            "testnet",
+            &descriptor::import(&desc2).unwrap(),
+            fp,
+        )
+        .unwrap();
+        assert!(is_cloud_assisted(&reg));
+    }
+
+    #[test]
+    fn time_based_and_absolute_timelocks_are_refused() {
+        let (agent, prime) = (test_key(0x42), test_key(0x11));
+        // older(4194305): the BIP68 type flag makes this 512 seconds, not blocks.
+        let time = format!(
+            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),older(4194305))))"
+        );
+        let err = register(&time).unwrap_err().to_string();
+        assert!(err.contains("time-based"), "got: {err}");
+        let abs = format!(
+            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),after(800000))))"
+        );
+        let err = register(&abs).unwrap_err().to_string();
+        assert!(err.contains("absolute"), "got: {err}");
+    }
+
+    /// A wallet registered before the fix, with a time-based recovery path: a PSBT
+    /// whose nSequence unlocks that path must not be read as a primary spend.
+    #[test]
+    fn legacy_time_based_recovery_spend_is_not_signed() {
+        let (secp, xpub, fp) = device();
+        let (agent, prime) = (test_key(0x42), test_key(0x11));
+        let desc = format!(
+            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),older(4194305))))"
+        );
+        let parsed = descriptor::import(&desc).unwrap();
+        let reg = RegisteredPolicy {
+            id: parsed.checksum.clone(),
+            name: "Legacy".into(),
+            network: "testnet".into(),
+            descriptor: parsed.canonical.clone(),
+            descriptor_checksum: parsed.checksum.clone(),
+            policy_fingerprint: parsed.checksum.clone(),
+            signers: policy::signers(&parsed.descriptor, fp),
+            // What the old analysis stored: the raw value as a "block count".
+            paths: vec![
+                nunchuk::SpendPath {
+                    kind: SpendPathKind::Primary,
+                    threshold: 2,
+                    total_keys: 2,
+                    relative_timelock_blocks: None,
+                    signer_fingerprints: vec![fp.to_string(), "x".into()],
+                },
+                nunchuk::SpendPath {
+                    kind: SpendPathKind::Recovery,
+                    threshold: 1,
+                    total_keys: 1,
+                    relative_timelock_blocks: Some(4_194_305),
+                    signer_fingerprints: vec![fp.to_string()],
+                },
+            ],
+            archived: false,
+        };
+        let mut psbt = build_owner_psbt(&secp, &reg, &xpub, fp).unwrap();
+        psbt.unsigned_tx.input[0].sequence = Sequence::from_512_second_intervals(1);
+        let m = lpsbt::match_psbt(&psbt, &reg, fp, GAP).unwrap();
+        assert!(!m.passport_can_sign, "reasons: {:?}", m.reasons);
+        assert_ne!(m.active_path, Some(SpendPathKind::Primary));
+    }
+
+    /// A second `register` can't replace the wallet under review, and confirm only
+    /// enrols the checksum the user reviewed.
+    #[test]
+    fn staged_import_cannot_be_swapped_before_confirm() {
+        use device_protocol::{Request, Response};
+        let st = test_state(false);
+        st.lock().unwrap().data_dir = fresh_dir("swap");
+        let prime = test_key(0x11);
+        let wallet = |agent: &str| {
+            format!(
+                "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),older(1000))))"
+            )
+        };
+        let (reviewed, swapped) = (wallet(&test_key(0x42)), wallet(&test_key(0x43)));
+        assert!(matches!(
+            process_request(
+                &st,
+                Request::Register {
+                    descriptor: reviewed.clone()
+                }
+            ),
+            Response::Pending { .. }
+        ));
+        let reviewed_sum = st
+            .lock()
+            .unwrap()
+            .pending_import
+            .as_ref()
+            .unwrap()
+            .descriptor_checksum
+            .clone();
+        assert!(matches!(
+            process_request(
+                &st,
+                Request::Register {
+                    descriptor: swapped
+                }
+            ),
+            Response::Error { .. }
+        ));
+        assert_eq!(
+            st.lock()
+                .unwrap()
+                .pending_import
+                .as_ref()
+                .unwrap()
+                .descriptor_checksum,
+            reviewed_sum,
+            "the staged wallet is unchanged"
+        );
+
+        // Confirm bound to a different checksum enrols nothing.
+        {
+            let mut g = st.lock().unwrap();
+            let before = g.policies.len();
+            assert!(commit_reviewed_import(&mut g, "deadbeef", "").is_err());
+            assert_eq!(g.policies.len(), before);
+            assert!(
+                g.pending_import.is_some(),
+                "still staged for a fresh review"
+            );
+            let reg = commit_reviewed_import(&mut g, &reviewed_sum, "Mine").unwrap();
+            assert_eq!(reg.descriptor_checksum, reviewed_sum);
+            assert!(g.policies.find_by_checksum(&reviewed_sum).is_some());
+        }
+        let dir = st.lock().unwrap().data_dir.clone();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
