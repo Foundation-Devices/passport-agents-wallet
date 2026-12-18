@@ -30,6 +30,9 @@ pub enum SignKind {
     Declined,
 }
 
+/// Most host-reported `External` rows kept in the ledger (oldest dropped first).
+pub const MAX_EXTERNAL_RECORDS: usize = 256;
+
 /// One entry in the ledger: a single signed transaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendRecord {
@@ -94,7 +97,7 @@ impl SpendHistory {
             .map(|r| r.txid.clone())
             .collect();
         let mut seen = std::collections::HashSet::new();
-        self.records.retain(|r| {
+        self.retain_records(|r| {
             // Never dedup Declined rows: an attempt can be declined once and later
             // (re-pushed) approved, and BOTH belong in the audit trail despite sharing
             // the unsigned-tx txid. Only the signed kinds are deduped.
@@ -108,16 +111,55 @@ impl SpendHistory {
         });
     }
 
+    /// `Vec::retain` that keeps `session_start` pointing at the same record, so
+    /// dropping an earlier row never pulls a this-session debit out of the session
+    /// sum.
+    fn retain_records(&mut self, mut keep: impl FnMut(&SpendRecord) -> bool) {
+        let mut idx = 0usize;
+        let mut removed_before_session = 0usize;
+        let session_start = self.session_start;
+        self.records.retain(|r| {
+            let k = keep(r);
+            if !k && idx < session_start {
+                removed_before_session += 1;
+            }
+            idx += 1;
+            k
+        });
+        self.session_start = session_start.saturating_sub(removed_before_session);
+    }
+
     /// Append a record. The caller MUST persist before releasing the signature.
     /// A device-signed record replaces any host-logged `External` row for the same
     /// txid, so the debit is never shadowed by an unverified report (SFT-8638).
+    ///
+    /// Host-reported `External` rows are display-only, so only the newest
+    /// `MAX_EXTERNAL_RECORDS` are kept: a host can't grow the ledger past the
+    /// persistence cap with reports alone (SFT-8800).
     pub fn record(&mut self, r: SpendRecord) {
         if Self::device_signed(&r) {
             let txid = r.txid.clone();
-            self.records
-                .retain(|x| !(matches!(x.kind, SignKind::External) && x.txid == txid));
+            self.retain_records(|x| !(matches!(x.kind, SignKind::External) && x.txid == txid));
         }
+        let external = matches!(r.kind, SignKind::External);
         self.records.push(r);
+        if external {
+            let count = self
+                .records
+                .iter()
+                .filter(|x| matches!(x.kind, SignKind::External))
+                .count();
+            let mut excess = count.saturating_sub(MAX_EXTERNAL_RECORDS);
+            if excess > 0 {
+                self.retain_records(|x| {
+                    if excess > 0 && matches!(x.kind, SignKind::External) {
+                        excess -= 1;
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -414,5 +456,41 @@ mod tests {
         h.dedup_by_txid();
         assert_eq!(h.len(), 1);
         assert_eq!(h.total(), 1_000);
+    }
+
+    /// SFT-8800: host-reported rows are capped, oldest first, and dropping rows
+    /// before the session boundary never shifts a this-session debit out of the
+    /// session sum.
+    #[test]
+    fn external_rows_are_capped_and_session_stays_put() {
+        let mut h = SpendHistory::new();
+        h.record(rec_tx("E0", 1, SignKind::External));
+        h.record(rec_tx("A0", 1_000, SignKind::Auto));
+        h.begin_session();
+        h.record(rec_tx("A1", 7_000, SignKind::Auto));
+        for i in 1..=MAX_EXTERNAL_RECORDS {
+            h.record(rec_tx(&format!("E{i}"), 1, SignKind::External));
+        }
+        let externals = h
+            .records
+            .iter()
+            .filter(|r| matches!(r.kind, SignKind::External))
+            .count();
+        assert_eq!(externals, MAX_EXTERNAL_RECORDS);
+        assert!(!h.has_txid("E0"), "oldest external row dropped");
+        assert_eq!(h.spent_this_session(), 7_000, "session debit still counted");
+        assert_eq!(h.total(), 8_000);
+    }
+
+    /// A device-signed row replacing a pre-session External row keeps the session.
+    #[test]
+    fn replacing_external_row_keeps_session_boundary() {
+        let mut h = SpendHistory::new();
+        h.record(rec_tx("T", 5, SignKind::External));
+        h.record(rec_tx("A0", 1_000, SignKind::Auto));
+        h.begin_session();
+        h.record(rec_tx("A1", 2_000, SignKind::Auto));
+        h.record(rec_tx("T", 3_000, SignKind::Auto));
+        assert_eq!(h.spent_this_session(), 5_000);
     }
 }
