@@ -181,6 +181,8 @@ struct Pending {
     matched: lpsbt::MatchResult,
     /// Net outflow (payment + fee) the gate metered, in sats.
     outflow: u64,
+    /// Why `approval_reason` held this spend, shown on the review screen.
+    approval_reason: Option<String>,
 }
 
 fn app_main(_cx: AppContext, ui: AppWindow) {
@@ -516,36 +518,23 @@ fn app_main(_cx: AppContext, ui: AppWindow) {
                                 return;
                             }
                         };
-                        let (decision, can_sign) = {
-                            let st = state2.lock().unwrap();
-                            (
-                                gate::decide(&st.spend_policy, &st.history, outflow, now_secs()),
-                                m.passport_can_sign && m.matched,
-                            )
+                        let can_sign = m.passport_can_sign && m.matched;
+                        // Hold the lock from the check to the debit, so a spend signed
+                        // for the host can't use up the budget in between.
+                        let mut st = state2.lock().unwrap();
+                        let approval_reason = approval_reason(&st, &reg, &psbt, &m, outflow);
+                        let pending = Pending {
+                            psbt,
+                            policy: reg,
+                            matched: m,
+                            outflow,
+                            approval_reason,
                         };
-                        populate_review(&ui, &reg, &psbt, &m, outflow, &decision);
-                        // Recovery-path spends ALWAYS require a physical tap, regardless
-                        // of amount (the agent isn't involved; this is an emergency sweep).
-                        let is_recovery = matches!(m.active_path, Some(SpendPathKind::Recovery));
-                        // Autonomous path: within policy AND signable AND not recovery.
-                        if can_sign && !decision.requires_approval() && !is_recovery {
-                            auto_sign_pending(
-                                &ui,
-                                &state2,
-                                Pending {
-                                    psbt,
-                                    policy: reg,
-                                    matched: m,
-                                    outflow,
-                                },
-                            );
+                        populate_review(&ui, &pending);
+                        if can_sign && pending.approval_reason.is_none() {
+                            auto_sign_pending(&ui, &mut st, pending);
                         } else {
-                            state2.lock().unwrap().pending = Some(Pending {
-                                psbt,
-                                policy: reg,
-                                matched: m,
-                                outflow,
-                            });
+                            st.pending = Some(pending);
                             set_status(&ui, tr::lookup_id(TrId::StatusLoadedPsbt));
                         }
                     }
@@ -1368,9 +1357,7 @@ fn app_main(_cx: AppContext, ui: AppWindow) {
             // 2b) A newly-arrived over-policy spend -> sign-review screen. Only on arrival
             // (signal or a fresh pop), never every tick, so the user can leave the screen.
             if (sign_signal || popped) && st.pending.is_some() {
-                let p = st.pending.as_ref().unwrap();
-                let decision = gate::decide(&st.spend_policy, &st.history, p.outflow, now_secs());
-                populate_review(&ui, &p.policy, &p.psbt, &p.matched, p.outflow, &decision);
+                populate_review(&ui, st.pending.as_ref().unwrap());
                 cb.set_review_ready(true);
                 cb.set_usb_sign_pending(true);
             }
@@ -1436,6 +1423,73 @@ fn is_cloud_assisted(reg: &RegisteredPolicy) -> bool {
         >= 2
 }
 
+/// Why this spend needs a tap on Passport, or `None` if it may be signed unattended.
+/// Every route that can sign without a tap must ask here, so that a PSBT loaded on
+/// the device and one sent by the host are held to the same policy (SFT-9192).
+fn approval_reason(
+    st: &AppState,
+    reg: &RegisteredPolicy,
+    psbt: &Psbt,
+    m: &lpsbt::MatchResult,
+    outflow: u64,
+) -> Option<String> {
+    // Recovery always needs a tap: the agent isn't involved, it's an emergency sweep.
+    if matches!(m.active_path, Some(SpendPathKind::Recovery)) {
+        return Some("recovery spend: approve on device".to_string());
+    }
+    if st.safe_mode {
+        // Fail-closed: a corrupt ledger/policy or a failed debit-write pauses all
+        // auto-signing until the user resolves it on the Policy screen.
+        return Some(
+            "auto-signing is paused (see the alert on Home); approve on device".to_string(),
+        );
+    }
+    // `reg` can be a copy taken before a match that ran for seconds without the lock,
+    // so ask the store: the owner may have archived or deleted the wallet meanwhile.
+    match st.policies.find_by_checksum(&reg.descriptor_checksum) {
+        // Off the home list, so its owner wouldn't notice it spending. Not refused:
+        // archiving must never lock up the coins.
+        Some(current) if current.archived => {
+            return Some("this wallet is archived; approve on device".to_string());
+        }
+        Some(_) => {}
+        // Its own limits were deleted with it, so the ones below would be the defaults.
+        None => return Some("this wallet was deleted; approve on device".to_string()),
+    }
+    // Per-wallet policy + budget: this wallet's override (or the global default) and
+    // ONLY this wallet's spend history. A runaway agent on one wallet can't consume
+    // another's budget or slip past another's allowlist.
+    let wpolicy = st.policy_for(&reg.descriptor_checksum);
+    if wpolicy.frozen {
+        // The user's deliberate kill-switch: everything needs a tap.
+        return Some("auto-signing is frozen; approve on device".to_string());
+    }
+    // Destination allowlist: when set, every non-change output must be on the list
+    // to auto-sign; anything else needs a tap. Fail closed if we can't resolve the
+    // destinations. Bounds WHERE the agent can send, not just how much.
+    if !wpolicy.allowlist.is_empty() {
+        let network = network_from_policy(reg).unwrap_or(DEFAULT_NETWORK);
+        let allowed = lpsbt::outgoing_addresses(psbt, reg, GAP, network).is_ok_and(|dests| {
+            dests.iter().all(|d| {
+                !d.is_empty() && wpolicy.allowlist.iter().any(|a| a.eq_ignore_ascii_case(d))
+            })
+        });
+        if !allowed {
+            return Some("a destination isn't on your allowlist; approve on device".to_string());
+        }
+    }
+    let whistory = st.history.for_wallet(&reg.descriptor_checksum);
+    if let gate::Decision::RequireApproval { reason, .. } =
+        gate::decide(&wpolicy, &whistory, outflow, now_secs())
+    {
+        return Some(reason);
+    }
+    // In a 2-of-3 (cloud-assisted), Prime NEVER auto-signs: the agent handles routine
+    // spends with the Platform Key, so anything that reaches Prime is your over-limit
+    // approval. In a 2-of-2 (sovereign), Prime auto-signs whatever got this far.
+    is_cloud_assisted(reg).then(|| "Routed to Passport for your approval".to_string())
+}
+
 fn sign_within_policy(st: &mut AppState, psbt: Psbt) -> SignResult {
     let policies = st.policies.all().to_vec();
     let fp = st.fp;
@@ -1463,53 +1517,7 @@ fn sign_within_policy(st: &mut AppState, psbt: Psbt) -> SignResult {
         }
     };
     let recovery = matches!(m.active_path, Some(SpendPathKind::Recovery));
-    let network = network_from_policy(&reg).unwrap_or(DEFAULT_NETWORK);
-    // Per-wallet policy + budget: this wallet's override (or the global default) and
-    // ONLY this wallet's spend history. A runaway agent on one wallet can't consume
-    // another's budget or slip past another's allowlist.
-    let checksum = reg.descriptor_checksum.clone();
-    let wpolicy = st.policy_for(&checksum);
-    let whistory = st.history.for_wallet(&checksum);
-    // Destination allowlist: when set, every non-change output must be on the list
-    // to auto-sign; anything else needs a tap. Fail closed if we can't resolve the
-    // destinations. Bounds WHERE the agent can send, not just how much.
-    let dests_allowed = if wpolicy.allowlist.is_empty() {
-        true
-    } else {
-        match lpsbt::outgoing_addresses(&psbt, &reg, GAP, network) {
-            Ok(dests) => dests.iter().all(|d| {
-                !d.is_empty() && wpolicy.allowlist.iter().any(|a| a.eq_ignore_ascii_case(d))
-            }),
-            Err(_) => false,
-        }
-    };
-    // Decide whether this needs an on-device tap. Recovery always does. In a 2-of-3
-    // (cloud-assisted), Prime NEVER auto-signs: the agent handles routine spends with
-    // the Platform Key, so anything that reaches Prime is your over-limit approval.
-    // In a 2-of-2 (sovereign), Prime auto-signs within policy and the gate decides.
-    let approval_reason: Option<String> = if recovery {
-        Some("recovery spend: approve on device".to_string())
-    } else if st.safe_mode {
-        // Fail-closed: a corrupt ledger/policy or a failed debit-write pauses all
-        // auto-signing until the user resolves it on the Policy screen.
-        Some("auto-signing is paused (see the alert on Home); approve on device".to_string())
-    } else if wpolicy.frozen {
-        // The user's deliberate kill-switch: everything needs a tap.
-        Some("auto-signing is frozen; approve on device".to_string())
-    } else if !dests_allowed {
-        Some("a destination isn't on your allowlist; approve on device".to_string())
-    } else {
-        let gate_reason = match gate::decide(&wpolicy, &whistory, outflow, now_secs()) {
-            gate::Decision::RequireApproval { reason, .. } => Some(reason),
-            _ => None,
-        };
-        if is_cloud_assisted(&reg) {
-            Some(gate_reason.unwrap_or_else(|| "Routed to Passport for your approval".to_string()))
-        } else {
-            gate_reason
-        }
-    };
-    if let Some(reason) = approval_reason {
+    if let Some(reason) = approval_reason(st, &reg, &psbt, &m, outflow) {
         // Don't re-queue a PSBT we're already handling: on screen, in the queue,
         // currently being signed off-thread, or already signed + cached. Without the
         // last two, a host re-sending mid-/post-sign would surface a phantom approval.
@@ -1529,11 +1537,13 @@ fn sign_within_policy(st: &mut AppState, psbt: Psbt) -> SignResult {
                 policy: reg,
                 matched: m,
                 outflow,
+                approval_reason: Some(reason.clone()),
             });
             st.usb_sign_pending = true;
         }
         return SignResult::Pending { reason, recovery };
     }
+    let network = network_from_policy(&reg).unwrap_or(DEFAULT_NETWORK);
     let master = match master_for_network(&st.seed, network) {
         Ok(m) => m,
         Err(e) => {
@@ -2182,14 +2192,14 @@ fn signer_roles(reg: &RegisteredPolicy) -> Vec<(String, String)> {
         .collect()
 }
 
-fn populate_review(
-    ui: &AppWindow,
-    reg: &RegisteredPolicy,
-    psbt: &Psbt,
-    m: &lpsbt::MatchResult,
-    outflow: u64,
-    decision: &gate::Decision,
-) {
+fn populate_review(ui: &AppWindow, pending: &Pending) {
+    let Pending {
+        psbt,
+        policy: reg,
+        matched: m,
+        approval_reason,
+        ..
+    } = pending;
     let cb = ui.global::<Callbacks>();
     let is_recovery = matches!(m.active_path, Some(SpendPathKind::Recovery));
     let network = network_from_policy(reg).unwrap_or(DEFAULT_NETWORK);
@@ -2278,15 +2288,8 @@ fn populate_review(
     };
     cb.set_review_status(status.into());
 
-    let _ = outflow;
-    cb.set_review_gate_auto(!decision.requires_approval());
-    cb.set_review_gate_reason(
-        match decision {
-            gate::Decision::RequireApproval { reason, .. } => reason.clone(),
-            _ => String::new(),
-        }
-        .into(),
-    );
+    cb.set_review_gate_auto(approval_reason.is_none());
+    cb.set_review_gate_reason(approval_reason.clone().unwrap_or_default().into());
 }
 
 /// Put the review screen into a clean refusal/empty state with a message (used
@@ -3707,10 +3710,10 @@ fn build_demo_psbt(
 }
 
 /// Sign a pending PSBT autonomously (within policy, no human tap), record it in
-/// the ledger as an auto-sign, and show in-screen success.
-fn auto_sign_pending(ui: &AppWindow, state: &Arc<Mutex<AppState>>, pending: Pending) {
+/// the ledger as an auto-sign, and show in-screen success. The caller has already
+/// checked `approval_reason`, under the same lock as `st`.
+fn auto_sign_pending(ui: &AppWindow, st: &mut AppState, pending: Pending) {
     let signed_ok = {
-        let mut st = state.lock().unwrap();
         let network = network_from_policy(&pending.policy).unwrap_or(DEFAULT_NETWORK);
         let master = match master_for_network(&st.seed, network) {
             Ok(m) => m,
@@ -4369,7 +4372,12 @@ mod tests {
         let seed = [0x11u8; 32];
         let master = Xpriv::new_master(DEFAULT_NETWORK, &seed).unwrap();
         let fp = master.fingerprint(&secp);
-        let dir = std::env::temp_dir().join(format!("nunchuk-proc-{}", with_platform as u8));
+        // One folder per test: they run in parallel, and each starts by emptying its own.
+        let dir = std::env::temp_dir().join(format!(
+            "nunchuk-proc-{}-{:?}",
+            with_platform as u8,
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut policies = store::PolicyStore::new();
@@ -5356,6 +5364,164 @@ mod tests {
         let m = lpsbt::match_psbt(&psbt, &reg, fp, GAP).unwrap();
         assert!(!m.passport_can_sign, "reasons: {:?}", m.reasons);
         assert_ne!(m.active_path, Some(SpendPathKind::Primary));
+    }
+
+    /// The check behind both signing routes, a PSBT loaded on the device and one sent
+    /// by the host: each thing that must force a tap does so on its own.
+    #[test]
+    fn every_policy_check_forces_a_tap() {
+        let state = test_state(false);
+        let mut st = state.lock().unwrap();
+        let reg = st.policies.all()[0].clone();
+        let id = reg.descriptor_checksum.clone();
+        let psbt = build_demo_psbt(&st.seed, &st.secp, st.fp, &reg, 50_000).unwrap();
+        let mut m = lpsbt::match_psbt(&psbt, &reg, st.fp, GAP).unwrap();
+        let outflow = lpsbt::outflow_sats(&psbt, &reg, GAP).unwrap();
+        let held = |reason: Option<String>, expected: &str| {
+            let reason = reason.unwrap_or_else(|| panic!("not held, expected: {expected}"));
+            assert!(
+                reason.contains(expected),
+                "{reason:?}, expected: {expected}"
+            );
+        };
+        assert_eq!(approval_reason(&st, &reg, &psbt, &m, outflow), None);
+
+        st.safe_mode = true;
+        held(approval_reason(&st, &reg, &psbt, &m, outflow), "paused");
+        st.safe_mode = false;
+
+        st.policies.set_archived(&id, true).unwrap();
+        held(approval_reason(&st, &reg, &psbt, &m, outflow), "archived");
+        st.policies.set_archived(&id, false).unwrap();
+
+        let everyday = m.active_path.replace(SpendPathKind::Recovery);
+        held(approval_reason(&st, &reg, &psbt, &m, outflow), "recovery");
+        m.active_path = everyday;
+
+        // The rest are set on this wallet only; the default policy allows the spend.
+        let own = |change: fn(&mut gate::SpendPolicy)| {
+            let mut policy = gate::SpendPolicy::default();
+            change(&mut policy);
+            policy
+        };
+        st.wallet_policies
+            .insert(id.clone(), own(|p| p.frozen = true));
+        held(approval_reason(&st, &reg, &psbt, &m, outflow), "frozen");
+        st.wallet_policies.insert(
+            id.clone(),
+            own(|p| p.allowlist = vec!["tb1qelsewhere".into()]),
+        );
+        held(approval_reason(&st, &reg, &psbt, &m, outflow), "allowlist");
+        st.wallet_policies
+            .insert(id.clone(), own(|p| p.per_tx_limit_sats = 10_000));
+        held(
+            approval_reason(&st, &reg, &psbt, &m, outflow),
+            gate::CapKind::PerTx.label(),
+        );
+
+        // With every destination on the allowlist, it needs no tap.
+        let network = network_from_policy(&reg).unwrap();
+        let allowlist = lpsbt::outgoing_addresses(&psbt, &reg, GAP, network).unwrap();
+        assert!(!allowlist.is_empty());
+        let policy = st.wallet_policies.get_mut(&id).unwrap();
+        *policy = gate::SpendPolicy {
+            allowlist,
+            ..Default::default()
+        };
+        assert_eq!(approval_reason(&st, &reg, &psbt, &m, outflow), None);
+    }
+
+    /// A wallet is held to its own budget: what another wallet spent doesn't count
+    /// against it, and what it spent itself does.
+    #[test]
+    fn approval_reason_counts_only_this_wallets_spends() {
+        let state = test_state(false);
+        let mut st = state.lock().unwrap();
+        let reg = st.policies.all()[0].clone();
+        let psbt = build_demo_psbt(&st.seed, &st.secp, st.fp, &reg, 50_000).unwrap();
+        let m = lpsbt::match_psbt(&psbt, &reg, st.fp, GAP).unwrap();
+        let outflow = lpsbt::outflow_sats(&psbt, &reg, GAP).unwrap();
+        let spent = |wallet_id: &str| history::SpendRecord {
+            unix_time: now_secs(),
+            amount_sats: 480_000, // of the default 500k a day
+            dest: String::new(),
+            kind: history::SignKind::Auto,
+            txid: wallet_id.into(),
+            wallet: String::new(),
+            wallet_id: wallet_id.into(),
+        };
+        st.history.record(spent("another wallet"));
+        assert_eq!(approval_reason(&st, &reg, &psbt, &m, outflow), None);
+        st.history.record(spent(&reg.descriptor_checksum));
+        let reason = approval_reason(&st, &reg, &psbt, &m, outflow).unwrap();
+        assert!(reason.contains("24-hour cap"), "{reason:?}");
+    }
+
+    /// Passport is the approver in a 2-of-3, so even a small spend needs a tap.
+    #[test]
+    fn two_of_three_always_needs_a_tap() {
+        let state = test_state(true);
+        let st = state.lock().unwrap();
+        let reg = st.policies.all()[0].clone();
+        let psbt = build_demo_psbt(&st.seed, &st.secp, st.fp, &reg, 50_000).unwrap();
+        let m = lpsbt::match_psbt(&psbt, &reg, st.fp, GAP).unwrap();
+        let outflow = lpsbt::outflow_sats(&psbt, &reg, GAP).unwrap();
+        assert!(
+            !gate::decide(&st.spend_policy, &st.history, outflow, now_secs()).requires_approval()
+        );
+        assert!(approval_reason(&st, &reg, &psbt, &m, outflow).is_some());
+    }
+
+    /// An archived wallet still matches, so its coins stay spendable, but the host
+    /// can't spend from it without a tap.
+    #[test]
+    fn archived_wallet_waits_for_a_tap() {
+        use device_protocol::{Request, Response};
+        let state = test_state(false);
+        let request = {
+            let mut st = state.lock().unwrap();
+            let id = st.policies.all()[0].descriptor_checksum.clone();
+            let reg = st.policies.set_archived(&id, true).unwrap();
+            let psbt = build_demo_psbt(&st.seed, &st.secp, st.fp, &reg, 50_000).unwrap();
+            Request::Sign {
+                psbt: psbt_base64(&psbt),
+            }
+        };
+        match process_request(&state, request) {
+            Response::Pending { reason } => assert!(reason.contains("archived"), "{reason:?}"),
+            o => panic!("an archived wallet must not auto-sign, got {o:?}"),
+        }
+        let st = state.lock().unwrap();
+        let held = st.pending_queue.front().expect("queued for approval");
+        assert!(held.approval_reason.as_ref().unwrap().contains("archived"));
+        assert!(st.history.records.is_empty(), "nothing was signed");
+    }
+
+    /// A loaded PSBT is matched against a copy of the wallets, without the lock. A
+    /// wallet archived or deleted before the match returns must still need a tap.
+    #[test]
+    fn wallet_archived_or_deleted_during_matching_needs_a_tap() {
+        let state = test_state(false);
+        let (psbt, policies, fp) = {
+            let st = state.lock().unwrap();
+            let policies = st.policies.all().to_vec();
+            let psbt = build_demo_psbt(&st.seed, &st.secp, st.fp, &policies[0], 50_000).unwrap();
+            (psbt, policies, st.fp)
+        };
+        let (reg, m) = match_owned(&psbt, &policies, fp, GAP).unwrap().unwrap();
+        let outflow = lpsbt::outflow_sats(&psbt, &reg, GAP).unwrap();
+        let id = reg.descriptor_checksum.clone();
+        let mut st = state.lock().unwrap();
+        assert_eq!(approval_reason(&st, &reg, &psbt, &m, outflow), None);
+
+        st.policies.set_archived(&id, true).unwrap();
+        assert!(!reg.archived, "the matched copy is out of date");
+        let reason = approval_reason(&st, &reg, &psbt, &m, outflow).unwrap();
+        assert!(reason.contains("archived"), "{reason:?}");
+
+        assert!(st.policies.remove(&id));
+        let reason = approval_reason(&st, &reg, &psbt, &m, outflow).unwrap();
+        assert!(reason.contains("deleted"), "{reason:?}");
     }
 
     /// A second `register` can't replace the wallet under review, and confirm only
