@@ -137,6 +137,7 @@ Prime's policy is per-wallet and lives on the device. On the wallet's **Policy**
   need an RTC and are paused on hardware today).
 - **Destination allowlist** — spends to anything not on it need a tap.
 - **Freeze** — a kill-switch that forces every spend to a tap.
+- **Archive** (Advanced screen) — hides the wallet from Home and forces its spends to a tap.
 
 Prime auto-signs only when a spend is within **every** active cap **and** its destination
 is allowed (or the allowlist is empty). Anything else is held for an on-device approval.
@@ -162,7 +163,7 @@ if SIGNED=$(prime-usb sign --psbt "$PSBT"); then
     nunchuk tx sign --wallet "$WALLET" --tx-id "$TXID" --psbt "$SIGNED"
     nunchuk tx broadcast --wallet "$WALLET" --tx-id "$TXID"
 else
-    # Exit 10: over policy / frozen / not-allowlisted / recovery -> Prime is holding it.
+    # Exit 10: over policy / frozen / not-allowlisted / archived / recovery -> Prime is holding it.
     echo "Prime is holding this for an on-device approval. Approve on the device, then re-run."
 fi
 ```
