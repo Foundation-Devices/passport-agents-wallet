@@ -53,7 +53,7 @@ coins to *create* a wallet, only to spend.
 
 ## Build it yourself
 
-This is a **standalone Foundation SDK app** (SDK **1.0.0**, targeting **KeyOS 1.4**).
+This is a **standalone Foundation SDK app** (SDK **1.1.0**, targeting **KeyOS 1.4**).
 No KeyOS source checkout required:
 
 ```bash
@@ -129,7 +129,7 @@ cargo check -p gui-app-nunchuk-signer     # both host + armv7a-unknown-xous-elf
 - Device key: `security.app_seed()` gives a master `Xpriv`, then BIP48 `m/48'/1'/0'/2'`.
 - Host transport is **stubbed** (`src/transport.rs`). USB-CDC was removed; the
   QuantumLink v2 replacement is not in the published SDK yet.
-- Builds standalone against the Foundation SDK 1.0.0 via the `.foundation-sdk`
+- Builds standalone against the Foundation SDK 1.1.0 via the `.foundation-sdk`
   mapping; no KeyOS source checkout.
 
 ## Status

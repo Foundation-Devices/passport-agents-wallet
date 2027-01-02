@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Foundation SDK setup
 
-Agents Wallet is a standalone Foundation SDK 1.0 application for KeyOS 1.4. It
+Agents Wallet is a standalone Foundation SDK 1.1 application for KeyOS 1.4. It
 does not require a KeyOS source checkout.
 
 ## Build an install archive

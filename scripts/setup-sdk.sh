@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_SDK="${FOUNDATION_SDK_ROOT:-$HOME/.foundation/sdk/foundation-sdk-1.0.0-aarch64-apple-darwin}"
+DEFAULT_SDK="${FOUNDATION_SDK_ROOT:-$HOME/.foundation/sdk/foundation-sdk-1.1.0-aarch64-apple-darwin}"
 SDK="${1:-$DEFAULT_SDK}"
 
 [ -d "$SDK/lib/keyos" ] || { echo "error: no SDK at $SDK (expected $SDK/lib/keyos)"; exit 1; }
