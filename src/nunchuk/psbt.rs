@@ -139,10 +139,9 @@ pub fn match_psbt(
         });
     }
 
-    // A wallet registered before time-based and absolute timelocks were refused
-    // can't have its active path inferred from nSequence: never sign for it
-    // (SFT-8800).
-    if let Some(why) = super::policy::unsupported_timelock(&policy.descriptor) {
+    // A wallet registered before such descriptors were refused can't have its active
+    // path inferred from nSequence: never sign for it (SFT-8800).
+    if let Some(why) = super::policy::unsupported_policy(&policy.descriptor) {
         reasons.push(why);
         return Ok(MatchResult {
             matched: true,

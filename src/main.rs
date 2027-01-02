@@ -5322,14 +5322,75 @@ mod tests {
         assert!(err.contains("absolute"), "got: {err}");
     }
 
-    /// A wallet registered before the fix, with a time-based recovery path: a PSBT
-    /// whose nSequence unlocks that path must not be read as a primary spend.
+    const HASH: &str = "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925";
+
     #[test]
-    fn legacy_time_based_recovery_spend_is_not_signed() {
+    fn conditions_the_screen_cannot_state_are_refused() {
+        let (a, p0) = (test_key(0x42), test_key(0x11));
+        let p1 = key_at(0x11, "m/48'/1'/1'/2'", None);
+        let p2 = key_at(0x11, "m/48'/1'/2'/2'", None);
+        let everyday = format!("multi(2,{a}/<0;1>/*,{p0}/<0;1>/*)");
+        let recovery_key = format!("v:pk({p1}/<0;1>/*)");
+        for (case, script) in [
+            (
+                "second, shorter timelock",
+                format!("or_d({everyday},and_v({recovery_key},or_i(older(52560),older(1))))"),
+            ),
+            (
+                "hashlock instead of the timelock",
+                format!("or_d({everyday},and_v({recovery_key},or_i(older(52560),sha256({HASH}))))"),
+            ),
+            (
+                "timelock that two keys can skip",
+                format!("or_d({everyday},thresh(2,pk({p1}/<0;1>/*),s:pk({p2}/<0;1>/*),sndv:older(52560)))"),
+            ),
+            (
+                "hashlock instead of the agent key",
+                format!("and_v(v:pk({p0}/<0;1>/*),or_i(multi(2,{a}/<0;1>/*,{p1}/<0;1>/*),sha256({HASH})))"),
+            ),
+            (
+                "Passport key instead of the agent key",
+                format!("and_v(v:pk({p0}/<0;1>/*),or_i(multi(2,{a}/<0;1>/*,{p1}/<0;1>/*),pk({p2}/<0;1>/*)))"),
+            ),
+            (
+                "hashlock added to the recovery",
+                format!("or_d({everyday},and_v({recovery_key},and_v(v:older(52560),sha256({HASH}))))"),
+            ),
+        ] {
+            let err = register(&format!("wsh({script})")).expect_err(case).to_string();
+            assert!(err.contains("can't show"), "{case}: {err}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_recovery_with_several_passport_keys() {
+        let (agent, prime) = (test_key(0x42), test_key(0x11));
+        let b = key_at(0x11, "m/48'/1'/1'/2'", None);
+        let c = key_at(0x11, "m/48'/1'/2'/2'", None);
+        let desc = format!(
+            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:multi(2,{prime}/<2;3>/*,{b}/<0;1>/*,{c}/<0;1>/*),older(1000))))"
+        );
+        let reg = register(&desc).expect("2-of-3 recovery registers");
+        let recovery = reg
+            .paths
+            .iter()
+            .find(|p| matches!(p.kind, SpendPathKind::Recovery))
+            .unwrap();
+        assert_eq!((recovery.threshold, recovery.total_keys), (2, 3));
+        assert_eq!(recovery.relative_timelock_blocks, Some(1000));
+    }
+
+    /// A wallet registered before the fix, whose recovery opens earlier than the stored
+    /// block count says: a PSBT that uses it must not be read as a primary spend.
+    fn assert_legacy_recovery_is_not_signed(
+        recovery_condition: &str,
+        stored_blocks: u32,
+        sequence: Sequence,
+    ) {
         let (secp, xpub, fp) = device();
         let (agent, prime) = (test_key(0x42), test_key(0x11));
         let desc = format!(
-            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),older(4194305))))"
+            "wsh(or_d(multi(2,{agent}/<0;1>/*,{prime}/<0;1>/*),and_v(v:pk({prime}/<2;3>/*),{recovery_condition})))"
         );
         let parsed = descriptor::import(&desc).unwrap();
         let reg = RegisteredPolicy {
@@ -5340,7 +5401,6 @@ mod tests {
             descriptor_checksum: parsed.checksum.clone(),
             policy_fingerprint: parsed.checksum.clone(),
             signers: policy::signers(&parsed.descriptor, fp),
-            // What the old analysis stored: the raw value as a "block count".
             paths: vec![
                 nunchuk::SpendPath {
                     kind: SpendPathKind::Primary,
@@ -5353,17 +5413,37 @@ mod tests {
                     kind: SpendPathKind::Recovery,
                     threshold: 1,
                     total_keys: 1,
-                    relative_timelock_blocks: Some(4_194_305),
+                    relative_timelock_blocks: Some(stored_blocks),
                     signer_fingerprints: vec![fp.to_string()],
                 },
             ],
             archived: false,
         };
         let mut psbt = build_owner_psbt(&secp, &reg, &xpub, fp).unwrap();
-        psbt.unsigned_tx.input[0].sequence = Sequence::from_512_second_intervals(1);
+        psbt.unsigned_tx.input[0].sequence = sequence;
         let m = lpsbt::match_psbt(&psbt, &reg, fp, GAP).unwrap();
+        assert!(m.matched);
         assert!(!m.passport_can_sign, "reasons: {:?}", m.reasons);
         assert_ne!(m.active_path, Some(SpendPathKind::Primary));
+    }
+
+    #[test]
+    fn legacy_time_based_recovery_spend_is_not_signed() {
+        // The old analysis stored the raw value as a "block count".
+        assert_legacy_recovery_is_not_signed(
+            "older(4194305)",
+            4_194_305,
+            Sequence::from_512_second_intervals(1),
+        );
+    }
+
+    #[test]
+    fn legacy_hidden_hashlock_recovery_spend_is_not_signed() {
+        assert_legacy_recovery_is_not_signed(
+            &format!("or_i(older(52560),sha256({HASH}))"),
+            52_560,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+        );
     }
 
     /// The check behind both signing routes, a PSBT loaded on the device and one sent

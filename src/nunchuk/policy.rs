@@ -21,9 +21,6 @@ pub fn analyze_paths(desc: &Descriptor<DescriptorPublicKey>) -> Result<Vec<Spend
     let policy = first
         .lift()
         .map_err(|e| Error::Parse(format!("lift to policy: {e}")))?;
-    if let Some(why) = timelock_problem(&policy) {
-        return Err(Error::Unsupported(why.into()));
-    }
 
     // Flatten the OR-disjunction tree into individual spend branches. A
     // decaying policy nests its recovery tiers (`or_d(primary, or_d(rec1,
@@ -31,7 +28,10 @@ pub fn analyze_paths(desc: &Descriptor<DescriptorPublicKey>) -> Result<Vec<Spend
     // splitting the top level.
     let mut branches: Vec<&Sem> = Vec::new();
     collect_branches(&policy, &mut branches);
-    let paths: Vec<SpendPath> = branches.iter().map(|b| analyze_branch(b)).collect();
+    let paths = branches
+        .iter()
+        .map(|b| analyze_branch(b))
+        .collect::<Result<Vec<SpendPath>>>()?;
     if paths.is_empty() {
         return Err(Error::Unsupported("no spendable paths found".into()));
     }
@@ -55,41 +55,69 @@ fn collect_branches<'a>(sem: &'a Sem, out: &mut Vec<&'a Sem>) {
     out.push(sem);
 }
 
-fn analyze_branch(sem: &Sem) -> SpendPath {
-    let older = find_older(sem);
-    let fingerprints = collect_keys(sem);
-    let (threshold, total) = key_threshold(sem);
-    SpendPath {
+/// Every condition on a spend path must be one the approval screen can state: keys,
+/// or one k-of-n of keys, plus at most one timelock counted in blocks. Anything else
+/// is refused, because a condition that is dropped here is neither shown to the user
+/// nor held back from auto-signing.
+fn analyze_branch(sem: &Sem) -> Result<SpendPath> {
+    let refuse = |why: &str| Err(Error::Unsupported(why.into()));
+    let mut conditions: Vec<&Sem> = Vec::new();
+    collect_conditions(sem, &mut conditions);
+
+    let mut keys: Vec<&Sem> = Vec::new();
+    let mut multisig: Option<(usize, Vec<&Sem>)> = None;
+    let mut older: Option<u32> = None;
+    for condition in conditions {
+        match condition {
+            Semantic::Key(_) => keys.push(condition),
+            Semantic::Thresh(t)
+                if multisig.is_none()
+                    && t.iter().all(|c| matches!(c.as_ref(), Semantic::Key(_))) =>
+            {
+                multisig = Some((t.k(), t.iter().map(|c| c.as_ref()).collect()));
+            }
+            Semantic::After(_) => return refuse("absolute timelocks (after) are not supported"),
+            Semantic::Older(n) if !n.is_height_locked() => {
+                return refuse("time-based relative timelocks are not supported; use a block count")
+            }
+            Semantic::Older(n) if older.is_none() => older = Some(n.to_consensus_u32()),
+            _ => return refuse("it has a spending condition that Passport can't show"),
+        }
+    }
+    let (threshold, keys) = match multisig {
+        None if !keys.is_empty() => (keys.len(), keys),
+        Some(multisig) if keys.is_empty() => multisig,
+        _ => return refuse("it has a spending condition that Passport can't show"),
+    };
+
+    Ok(SpendPath {
         kind: if older.is_some() {
             SpendPathKind::Recovery
         } else {
             SpendPathKind::Primary
         },
         threshold,
-        total_keys: total,
+        total_keys: keys.len(),
         relative_timelock_blocks: older,
-        signer_fingerprints: fingerprints,
-    }
+        signer_fingerprints: keys.iter().flat_map(|k| collect_keys(k)).collect(),
+    })
 }
 
-/// Recovery paths are matched against each input's nSequence as a block count, so
-/// only relative block-height timelocks are modelled. A time-based `older()` or
-/// any absolute `after()` would be misread as a primary path and auto-signed
-/// (SFT-8800), so such descriptors are refused.
-fn timelock_problem(sem: &Sem) -> Option<&'static str> {
+/// Flatten AND nodes (`Thresh(n, n)`) into the conditions that must all hold.
+fn collect_conditions<'a>(sem: &'a Sem, out: &mut Vec<&'a Sem>) {
     match sem {
-        Semantic::After(_) => Some("absolute timelocks (after) are not supported"),
-        Semantic::Older(n) if !n.is_height_locked() => {
-            Some("time-based relative timelocks are not supported; use a block count")
+        Semantic::Thresh(t) if t.k() == t.n() => {
+            for sub in t.iter() {
+                collect_conditions(sub.as_ref(), out);
+            }
         }
-        Semantic::Thresh(t) => t.iter().find_map(|c| timelock_problem(c.as_ref())),
-        _ => None,
+        _ => out.push(sem),
     }
 }
 
-/// Why a registered descriptor's timelocks can't be handled, if they can't. Checked
-/// at signing too, for wallets registered before such descriptors were refused.
-pub fn unsupported_timelock(descriptor_text: &str) -> Option<String> {
+/// Why a registered descriptor can't be handled, if it can't. Checked at signing too,
+/// for wallets registered before such descriptors were refused.
+pub fn unsupported_policy(descriptor_text: &str) -> Option<String> {
     let parsed = match super::descriptor::import(descriptor_text) {
         Ok(p) => p,
         Err(e) => return Some(format!("{e}")),
@@ -113,45 +141,6 @@ fn collect_keys(sem: &Sem) -> Vec<String> {
         Semantic::Key(pk) => vec![pk.master_fingerprint().to_string()],
         Semantic::Thresh(t) => t.iter().flat_map(|c| collect_keys(c.as_ref())).collect(),
         _ => vec![],
-    }
-}
-
-/// (required signatures, total keys) for a branch.
-fn key_threshold(sem: &Sem) -> (usize, usize) {
-    match sem {
-        Semantic::Key(_) => (1, 1),
-        Semantic::Thresh(t) => {
-            let children: Vec<&Sem> = t.iter().map(|a| a.as_ref()).collect();
-            let key_children = children
-                .iter()
-                .filter(|c| matches!(c, Semantic::Key(_)))
-                .count();
-            let timelock_slots = children
-                .iter()
-                .filter(|c| matches!(c, Semantic::Older(_) | Semantic::After(_)))
-                .count();
-            // Nested non-key, non-timelock child (e.g. an inner multisig thresh).
-            let nested: Vec<&&Sem> = children
-                .iter()
-                .filter(|c| {
-                    !matches!(
-                        c,
-                        Semantic::Key(_) | Semantic::Older(_) | Semantic::After(_)
-                    )
-                })
-                .collect();
-
-            if key_children > 0 && nested.is_empty() {
-                // A multisig (and/thresh of keys) optionally guarded by a timelock.
-                let k = t.k().saturating_sub(timelock_slots).max(1);
-                (k, key_children)
-            } else if let Some(inner) = nested.first() {
-                key_threshold(inner)
-            } else {
-                (1, key_children.max(1))
-            }
-        }
-        _ => (1, 1),
     }
 }
 
